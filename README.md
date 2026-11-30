@@ -1,6 +1,3 @@
-> [!WARNING]
-> **Archived as of October 2024. Development for this repository is continued at https://github.com/chalmersenergysystems/REGAL-public.**
-
 # REGAL
 
 A model of the Swedish (residential) low-voltage power grid estimated using public datasets. The model first dimensions
