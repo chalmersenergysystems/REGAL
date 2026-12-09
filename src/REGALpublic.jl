@@ -1,6 +1,12 @@
 module REGALpublic
 
-using ProgressMeter, TimerOutputs, CSV, MAT
+using ProgressMeter, TimerOutputs, CSV, MAT, Combinatorics
+
+# Time resolution constants 
+const INTERVAL = 15    # minutes                 
+const SLOTS_PER_HOUR = 60 ÷ INTERVAL   
+const SLOTS_PER_DAY = 24 * SLOTS_PER_HOUR
+const SLOTS_PER_YEAR = 365 * SLOTS_PER_DAY
 
 export runmodel, readrun, readbatch, daymatrix, DataFrame
 
@@ -10,33 +16,31 @@ include("networkmodel.jl")
 
 # In a run like df, dd, hh = runmodel():
 #
-# df[:, :viol_XX] is expected violations (in a 10-minute period) per cell and year
-# dd (or hh) is total expected violations (in a 10-minute period) in all cells per day (or per hour)
+# df[:, :viol_XX] is expected violations (in a 15-minute period) per cell and year
+# dd (or hh) is total expected violations (in a 15-minute period) in all cells per day (or per hour)
 #
 # With vv = df[:, [:viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]] |> Matrix
 # sum(vv, dims=1) .== sum(dd, dims=1) .== sum(hh, dims=1)
 #
-# To get probabilities (not likelihoods!!!) of a violation in a 10-minute period:
-# sum(vv, dims=1)/8760/6 .== mean(dd, dims=1)/24/6 .== mean(hh, dims=1)/365/6
+# To get probabilities (not likelihoods!!!) of a violation in a 15-minute period:
+# sum(vv, dims=1)/8760/SLOTS_PER_HOUR .== mean(dd, dims=1)/24/SLOTS_PER_HOUR .== mean(hh, dims=1)/365/SLOTS_PER_HOUR
 
 function runmodel(selectcells="city", coincidence="", shareEV=1;
-                runs=1, iterations_per_cell=100, save=true, seed=0, use_commercial=false, batchname="")
+                runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[])
     if isempty(coincidence)
         coincidencesuffix, usegridareas = "", false
-    elseif coincidence in ["BaseDirect"]
+    elseif coincidence == "Logged"
         coincidencesuffix, usegridareas = "_$coincidence", false
-    elseif coincidence in ["BaseV2G", "BaseSmart", "BaseMix"]
+    elseif coincidence == "Toymodel"
         coincidencesuffix, usegridareas = "_$coincidence", true
     end
-
     batchname = isempty(batchname) ? "" : "$batchname "
     
-    println("Loading datasets into memory...")
-    @time datasets = readdatasets(selectcells, "_BaseDirect", "", use_commercial)   # Use BaseDirect to get all dfgeo cells (SE1-4)
-    ncells = length(datasets.dfgeo.pop)
+    dfgeo_all = readgeodata(selectcells, "", cellids)
+    ncells = length(dfgeo_all.pop)
 
     seed = (seed > 0) ? seed : rand(1:999999)
-    println("\nRandom seed to reproduce this run: $seed\n")
+    println("\nRandom seed to reproduce this run (or batch): $seed\n")
 
     if runs > 1
         avgbatchviolations_days, avgbatchviolations_hours = zeros(Float64, 365, 5), zeros(Float64, 24, 5)
@@ -52,7 +56,7 @@ function runmodel(selectcells="city", coincidence="", shareEV=1;
             gridtext = usegridareas ? " with separate grid areas" : ""
             println("Run $i/$runs$gridtext:")
             df, dayviols, hourviols = startrun(selectcells, shareEV, coincidencesuffix, usegridareas;
-                                        iterations_per_cell, datasets, save, seed=seeds[i], use_commercial, batchname)
+                                        iterations_per_cell, save, seed=seeds[i], batchname)
             avgbatchviolations_days .+= dayviols
             avgbatchviolations_hours .+= hourviols
             dfs = [dfs; summarize(df, seeds[i])]
@@ -69,12 +73,11 @@ function runmodel(selectcells="city", coincidence="", shareEV=1;
             CSV.write("Gridmodelmeancells $batchname$selectcells$coincidencesuffix $seed table.csv", dft)
         end
 
-        return dft, dfs, datasets.dfgeo, avgbatchviolations_days, avgbatchviolations_hours
+        return dft, dfs, dfgeo_all, avgbatchviolations_days, avgbatchviolations_hours
     else
         df, dayviols, hourviols = startrun(selectcells, shareEV, coincidencesuffix, usegridareas;
-                                            iterations_per_cell, datasets, save, seed, use_commercial, batchname)
-        dfgeo = readgeodata(selectcells, "", use_commercial)
-        return df, summarize(df, seed), dfgeo, dayviols, hourviols
+                                            iterations_per_cell, save, seed, batchname)
+        return df, summarize(df, seed), dfgeo_all, dayviols, hourviols
     end
 end
 
@@ -92,11 +95,12 @@ function summarize(df=nothing, seed=0)
 end
 
 function startrun(selectcells="", shareEV=1, coincidencesuffix="", usegridareas=false;
-                    iterations_per_cell=100, datasets=nothing, save=true, seed=0, use_commercial=false, batchname="")
+                    iterations_per_cell=100, save=true, seed=0, batchname="")
 
     resultnames = [:Pop_density, :Pop_type, :nBranches, :CustomersCalc, :CustomersInitial, :CustomersPerKm,
-                    :CustomersPerTransformer, :NumberOfTransformers, :TrCap, :AVGEnergy, :PowerDemand, :LLVMax,
-                    :maxZearth, :meanCable, :TransformerDemand, :meanCableDemand, :minVoltage, :max_deltaPower,
+                    :CustomersPerTransformer, :NumberOfTransformers, :TrCap, :AVGEnergy, :LLVMax,
+                    :maxZearth, :Cable1, :Cable2, :Cable3, :Cable4, :Cable5, :nCab1, :nCab2, :nCab3, :nCab4, :nCab5,
+                    :TransformerDemand, :meanCableDemand, :minVoltage, :max_deltaPower,
                     :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]
 
     nresults = length(resultnames)
@@ -106,9 +110,9 @@ function startrun(selectcells="", shareEV=1, coincidencesuffix="", usegridareas=
         cellids = zeros(Int, 0)
         viol_days, viol_hours = zeros(Int, 365, 5), zeros(Int, 24, 5)
         for (i, gridarea) in enumerate(["SE1", "SE2", "SE3", "SE4"])
-            println("Loading datasets into memory...")
+            println("Running model with cells in $gridarea...")
             datasets = readdatasets(selectcells, coincidencesuffix, gridarea)
-            results, vdays, vhours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed+i-1, use_commercial)
+            results, vdays, vhours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
             viol_days .+= vdays
             viol_hours .+= vhours
             totalresults = [totalresults results]
@@ -118,10 +122,13 @@ function startrun(selectcells="", shareEV=1, coincidencesuffix="", usegridareas=
         ii = indexin(cellid_correctorder, cellids)
         totalresults = totalresults[:, ii]
     else
-        totalresults, viol_days, viol_hours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed, use_commercial)
+        datasets = readdatasets(selectcells, coincidencesuffix, "")
+        totalresults, viol_days, viol_hours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
     end
 
     df = DataFrame(totalresults', resultnames)
+    intcolumns = [1:5; 7:9; 13:22]
+    df[!, intcolumns] .= Int.(df[!, intcolumns])
     avgviolations_days, avgviolations_hours = viol_days/iterations_per_cell, viol_hours/iterations_per_cell
     if save
         savefiles("$batchname$selectcells$coincidencesuffix $seed", df, avgviolations_days, avgviolations_hours)
@@ -130,18 +137,19 @@ function startrun(selectcells="", shareEV=1, coincidencesuffix="", usegridareas=
     return df, avgviolations_days, avgviolations_hours
 end
 
-function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed, use_commercial)
-    params = getparams(2, 3, use_commercial)
+function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
+    params = getparams(2, 3)
     (; dfgeo) = datasets      # unpack these variables from datasets
 
     totalcells = length(dfgeo.pop)
     results = zeros(Float32, nresults, totalcells)
 
-    ToTCost = [zeros(18000, length(params.TransformerCap)) for i = 1:Threads.nthreads()]
-    violations_days = [zeros(Int, 365, 5) for i = 1:Threads.nthreads()]       # in a single cell only
-    violations_hours = [zeros(Int, 24, 5) for i = 1:Threads.nthreads()]         # in a single cell only
-    totalviolations_days = [zeros(Int, 365, 5) for i = 1:Threads.nthreads()]  # total over all cells
-    totalviolations_hours = [zeros(Int, 24, 5) for i = 1:Threads.nthreads()]    # total over all cells
+    p = 5
+    cablevars = (; cable_R=zeros(p), cable_X=zeros(p), nCables=zeros(Int, p), ixCable=zeros(Int, p), Cable=zeros(Int, p), Z_earth=zeros(p+1))
+    preallocated_arrays = (; ToTCost=zeros(18000, length(params.TransformerCap)), violations_days=zeros(Int, 365, p),
+        violations_hours=zeros(Int, 24, p), totalviolations_days=zeros(Int, 365, p), totalviolations_hours=zeros(Int, 24, p),
+        cablevars)
+    threaded_preallocated = [deepcopy(preallocated_arrays) for i=1:Threads.nthreads()+1]
 
     Random.seed!(seed)
     random_index_100 = stack(random_indices(100, 6, iterations_per_cell) for i=1:3; dims=3)   # (nprofiles in profile_coincidences, nsegments+1, iterations_per_cell), +1 segment for load from remaining customers at transformer
@@ -151,14 +159,16 @@ function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed, use_c
     progressbar = Progress(ncells, 1)
     @time Threads.@threads for cell in 1:ncells
         thr = Threads.threadid()
-        preallocated = (; ToTCost=ToTCost[thr], violations_days=violations_days[thr], violations_hours=violations_hours[thr], random_index_100)
+        preallocated = (; threaded_preallocated[thr]..., random_index_100)
         results[:, cell] = networkmodel!(cell, shareEV, iterations_per_cell, preallocated, datasets, params)
-        totalviolations_days[thr] .+= violations_days[thr]
-        totalviolations_hours[thr] .+= violations_hours[thr]
+        preallocated.totalviolations_days .+= preallocated.violations_days
+        preallocated.totalviolations_hours .+= preallocated.violations_hours
         next!(progressbar)
     end
 
-    return results, sum(totalviolations_days), sum(totalviolations_hours)
+    viol_days = sum(p.totalviolations_days for p in threaded_preallocated)
+    viol_hours = sum(p.totalviolations_hours for p in threaded_preallocated)
+    return results, viol_days, viol_hours
 end
 
 function savefiles(selectcells, df, dayviolations, hourviolations)

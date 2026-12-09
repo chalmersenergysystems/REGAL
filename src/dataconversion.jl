@@ -1,11 +1,13 @@
-using MAT, HDF5, H5Zzstd, Random, StatsBase, Shapefile, Rasters, ArchGDAL, GDAL_jll, Rasters.LookupArrays, Polynomials
+using MAT, HDF5, H5Zzstd, Random, StatsBase, Rasters, ArchGDAL, GDAL_jll, Rasters.LookupArrays, Polynomials
 import GeoDataFrames as GDF
 import GeoFormatTypes as GFT
-GI = Shapefile.GeoInterface
+GI = GDF.GeoInterface
+GO = GDF.GeometryOps
 AG = ArchGDAL
+
 DATAFOLDER = "$(@__DIR__)/../data"
 
-export readgeodata, setup, loadHDF5, GDF, GFT, GI, AG, CSV, Shapefile, Rasters, mean, openmap
+export readgeodata, setup, loadHDF5, GDF, GFT, GI, GO, AG, CSV, Rasters, mean, openmap
 
 "Read 1 km population data into a GeoDataFrame."
 function getpop()
@@ -14,7 +16,7 @@ function getpop()
     # gdf = GDF.read("$DATAFOLDER/TotRut_SweRef.gpkg")              # 534712 polygons and SWEREF99 cell ID ("Ruta")
     # gdf = GDF.read("$DATAFOLDER/totalbefolkning_1km_221231.gpkg")   # 114800 polygons, SWEREF99 cell ID, cellsize (=1000), population
     gdf = GDF.read("$DATAFOLDER/Totalbefolkning_1km_211231.gpkg")   # 114800 polygons, SWEREF99 cell ID, cellsize (=1000), population
-    select!(gdf, [:geom, :Ruta, :Pop])
+    select!(gdf, [:geometry, :Ruta, :Pop])
     rename!(gdf, [:geometry, :cellid, :pop])
 
     # Ruta/cellid refers to the lower left corner of each cell, so use the center to determine parent DeSO & municipality.
@@ -39,27 +41,33 @@ end
 function merge_pop_coords_deso()
     swe, dfdeso = getdesoraster()
     dfpop = getpop()
-    dfpop.deso .= ""
-    for r in eachrow(dfpop)
-        x, y = decode_coords(r.cellid)
-        ndx_deso = swe[X(At(x)),Y(At(y))]
-        if ndx_deso > 0
-            r.deso = dfdeso.deso[ndx_deso]
-        else
-            # 76 cells are not inside a DeSO, but 75 are immediately adjacent to one
-            neighbors = [swe[X(At(x-1000)),Y(At(y))], swe[X(At(x+1000)),Y(At(y))],
-                            swe[X(At(x)),Y(At(y-1000))], swe[X(At(x)),Y(At(y+1000))]]
-            realneighbors = neighbors[neighbors .> 0]
-            r.deso = isempty(realneighbors) ? "" : dfdeso.deso[mostfrequentelement(realneighbors)]
-        end
-    end
-    ii = findfirst(isempty.(dfpop.deso))    # one isolated cell left, "Svenska Högarna" outside Stockholm archepelago
-    delete!(dfpop, ii)     # No DeSO, so just delete it (only 7 pop)
-    # east, north = decode_coords(r.cellid)
-    # ArchGDAL.reproject([north, east], G.EPSG(3006), G.EPSG(4326))
+    indexes = lookup_all_cells_in_raster(dfpop, swe)
+    ok = indexes .> 0   # one isolated cell left, "Svenska Högarna" outside Stockholm archepelago, just delete it (only 7 pop)
+    dfpop = dfpop[ok, :]
+    dfpop.deso .= dfdeso.deso[indexes[ok]]
     # https://www.google.com/maps/@59.44709028024455,19.50796402393453,12z
     dfpop.cellid .= parse.(Int, dfpop.cellid)   # Convert cellid to integers
     dfpop, dfdeso
+end
+
+function lookup_all_cells_in_raster(dfcells, raster)
+    ncells = size(dfcells,1)
+    indexes = zeros(Int, ncells)
+    for i = 1:ncells
+        x, y = decode_coords(dfcells.cellid[i])
+        val = raster[X(At(x)),Y(At(y))]
+        if val > 0
+            indexes[i] = val
+        else
+            neighbors = view(raster, X(x-1000 .. x+1000), Y(y-1000 .. y+1000))
+            if all(neighbors .== 0)
+                neighbors = view(raster, X(x-2000 .. x+2000), Y(y-2000 .. y+2000))
+            end
+            realneighbors = neighbors[neighbors .> 0]
+            indexes[i] = isempty(realneighbors) ? 0 : mostfrequentelement(realneighbors)
+        end
+    end
+    return indexes
 end
 
 decode_coords(v::Vector) = permutedims(hcat(collect.(decode_coords.(v))...))
@@ -75,8 +83,8 @@ function getdesoraster()
     # Geopackage of DeSO boundaries (vector data):
     # https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/deso--demografiska-statistikomraden/
     dfdeso = GDF.read("$DATAFOLDER/DeSO_2018_v2.gpkg")
-    dfdeso.area_km2 = Rasters.GeoInterface.area.(dfdeso.geom) / 1e6
-    swe = rasterizeSWEREF99(dfdeso, :geom)
+    dfdeso.area_km2 = Rasters.GeoInterface.area.(dfdeso.geometry) / 1e6
+    swe = rasterizeSWEREF99(dfdeso, :geometry)
     return swe, dfdeso
     # colorindex = repeat(1:8, 748)
     # colors = copy(swe)
@@ -109,11 +117,19 @@ function rasterize_geovector(gv, xlim, ylim, interval, crs; T=UInt32, missingval
     return raster
 end
 
-"""aggregate_extents(gv)
+"Area of the intersection of two polygons"
+# THe GI.MultiPolygon wrappers shouldn't be needed, see https://github.com/evetion/GeoDataFrames.jl/issues/116#issuecomment-3008809795
 
+"Calculate the intersected area matrix of all 1 km cells and DeSO areas (9 minute run time)."
+
+# getcoords(point) = (GI.getcoord(point,1), GI.getcoord(point,2))
+# centercoords(geometry) = getcoords(GI.getpoint(GI.getgeom(geometry, 1), 1)) .+ 500
+# centerpoint(geometry) = AG.createpoint(centercoords(geometry))
+# centerintersects(p1, p2) = GI.intersects(centerpoint(p1), p2)
+
+"""aggregate_extents(gv)
     Calculate extent of the geovector `gv` by aggregating extents of its individual polygons."""
 function aggregate_extents(gv)
-    GI = Shapefile.GeoInterface
     xmin, xmax, ymin, ymax = Inf, -Inf, Inf, -Inf
     for g in gv
         x, y = values(GI.extent(g)) 
@@ -143,7 +159,6 @@ end
 coordindex(x, xlim) = (x - xlim[1]) ÷ 1000 + 1
 
 """Read statistics given per DeSO area och check compatibility of mutual DeSO row order.
-
     Return `(cars, persons_per_house, persons_per_contract, households, dwellings)`, where each of these is a DataFrame of those DeSO statistics."""
 function readdesostats(year=2021)
     yearstr = string(year)
@@ -256,6 +271,15 @@ function buildDESOdata()
     # n_apts1 = dfdeso.fracAP.*(dfdeso.apts + dfdeso.houses)
     # n_apts2 = dfdeso.fracAP_pw.*dfdeso.pop./dfdeso.popperapt      # identical except for NaNs
 
+    println("There are also DeSO stats for population sliced by age, gender, birthplace, etc.")
+    println("There are also DeSO stats for income and type of work (sliced by sector).")
+    println("\nShould we use fracAP_pw or fracAP_pw2?")
+
+    # colnames = [:deso, :kommunnamn, :lannamn, :cars, :pop_in_houses, :pop_in_apts]
+    # newnames = [:deso, :munic, :region, :desocars, :desopop_in_houses, :desopop_in_apts]
+    # df = innerjoin(dfpop, dfdeso[!, colnames], on=:deso)
+    # rename!(df, Dict(c => n for (c,n) in zip(colnames, newnames)))
+
     df = innerjoin(dfpop, dfdeso[!, [:deso, :kommunnamn, :lannamn, :popperapt, :popperhouse]], on=:deso)
     rename!(df, Dict(:kommunnamn => :munic, :lannamn => :region))
 
@@ -287,7 +311,7 @@ function buildDESOdata()
     households[rows] .= df.apts[rows]
     df.pop_in_apts[rows] .= df.pop[rows]
 
-    df.carsperHH .= df.cars ./ households
+    df.carsperHH .= min.(2.5, df.cars ./ households)
     df.fracAP .= df.apts ./ households
     df.fracAP_pw .= df.pop_in_apts ./ df.pop
 
@@ -344,7 +368,7 @@ function setup(scenarios)
     if scenarios == "full"
         save_profile_aggregations()
     elseif scenarios == "minimal"
-        save_profile_aggregations(["BaseDirect"])
+        save_profile_aggregations(["Logged"])
     else
         error("Please choose either 'full' or 'minimal'.")
     end
@@ -355,6 +379,12 @@ function savegeodata_DESO()
     dfgeo, dfdeso = buildDESOdata()
     CSV.write("$DATAFOLDER/geodata_DESO.csv", dfgeo)
 end
+
+# Geodataportalen
+# https://www.geodata.se/geodataportalen/srv/swe/catalog.search
+#     SE.PF Energiproduktionsanläggningar (NACE D) 
+#     SE.PF Tillverkningsindustrier (NACE C) 
+
 
 function mostfrequentelement(x)
     d = Dict{eltype(x), Int}()
@@ -386,7 +416,7 @@ end
 """readgeodata(selectcells, gridarea):
 
 Returns a DataFrame (114799 x 15), Swedish 1 km cells in rows, important columns: pop, carsperHH, fracAP."""
-function readgeodata(selectcells::String, gridarea="", use_commercial=false)
+function readgeodata(selectcells::String, gridarea="", cellids=Int[])
     if isempty(gridarea)
         text = ""
         gridnumber = 0
@@ -398,26 +428,31 @@ function readgeodata(selectcells::String, gridarea="", use_commercial=false)
     println("    loading cell geodata$text...")
     df = CSV.read("$DATAFOLDER/geodata_DESO.csv", DataFrame)
     
-    if selectcells == "all"
-        lowerpop, upperpop = 1, Inf
-    elseif selectcells == "rural"
-        lowerpop, upperpop = 1, 200
-    elseif selectcells == "urban"
-        lowerpop, upperpop = 200, 1000
-    elseif selectcells == "city"
-        lowerpop, upperpop = 1000, Inf
-    elseif selectcells == "fast"
-        lowerpop, upperpop = 6000, Inf
+    if selectcells == "cells"
+        ii = indexin(cellids, df.cellid) |> sort
+        dfgeo = df[ii, :]
+        return dfgeo
     else
-        error("Unrecognized selectcells, must be one of [all,rural,urban,city].")
+        if selectcells == "all"
+            lowerpop, upperpop = 1, Inf
+        elseif selectcells == "rural"
+            lowerpop, upperpop = 1, 200
+        elseif selectcells == "urban"
+            lowerpop, upperpop = 200, 1000
+        elseif selectcells == "city"
+            lowerpop, upperpop = 1000, Inf
+        elseif selectcells == "fast"
+            lowerpop, upperpop = 6000, Inf
+        else
+            error("Unrecognized selectcells, must be one of [all,rural,urban,city].")
+        end
+        rows = df.pop .>= lowerpop .&& df.pop .< upperpop
+        if gridnumber > 0
+            rows = rows .&& df.gridarea .== gridnumber
+        end
+        dfgeo = df[rows, :]
+        return dfgeo
     end
-    rows = df.pop .>= lowerpop .&& df.pop .< upperpop
-    if gridnumber > 0
-        rows = rows .&& df.gridarea .== gridnumber
-    end
-    dfgeo = df[rows, :]
-
-    return dfgeo
 end
 
 "insertcoords!(df): Calculate X & Y coordinates using the polygons in column 1 and insert into the dataframe."
@@ -425,7 +460,7 @@ function insertcoords!(df)
     len = nrow(df)
     insertcols!(df, 2, :X => zeros(Int, len), :Y => zeros(Int, len)) 
     for row in eachrow(df)
-        coordvect = Shapefile.GeoInterface.coordinates(row.geometry)[1][1]
+        coordvect = GI.coordinates(row.geometry)[1]
         coords = reduce(hcat, coordvect)'       # combine into matrix
         row.X, row.Y = round.(Int, mean(coords, dims=1))
     end
@@ -446,6 +481,7 @@ function saveHDF5(x, filename="coincidence", varname="coincidence")
     end
 end
 
+
 function get_charge_samples!(k, average_charge, charge)
     for j = 1:1000
         chargingcars = sample(1:429, k, replace=false)      # random sample, select k of the 429 cars for charging
@@ -455,25 +491,31 @@ function get_charge_samples!(k, average_charge, charge)
     return average_charge[:, ndx[1:10:1000]]                # choose every 10th sample, return avg charge for all 10 minute periods
 end
 
-function save_profile_aggregations(scenarios=["BaseDirect", "BaseSmart", "BaseV2G"]; n=100)
+function save_profile_aggregations(scenarios=["Logged", "Toymodel"]; n=100)
     # Runtime 22 + 17 + 51 seconds on laptop
     (; profilenumbers) = getparams(2, 3, false)
 
     for scenarioEV in scenarios
-        regions = (scenarioEV == "BaseDirect") ? [""] : ["_SE1", "_SE2", "_SE3", "_SE4"]
-        for region in regions
-            if scenarioEV == "BaseDirect"
-                cc = loadHDF5("BRD_chargedata", "chargedata")   # (52704, 429)
-            else
-                filename = (scenarioEV == "BaseSmart") ? "Optimal_EVcharging_percar_kWh" : "V2G_EVcharging_percar_kWh"
-                cc = CSV.read("$DATAFOLDER/$filename$region.csv", DataFrame) |> Matrix
-                cc = repeat(cc / 6.9, inner=(6,1))      # normalize EV load to 1.0 (max charge power = 6.9 kW) and expand hourly data to 10 minute periods 
+        regions = (scenarioEV == "Logged") ? [""] : ["_SE1", "_SE2", "_SE3", "_SE4"]
+        for (regnr, region) in enumerate(regions)
+            if scenarioEV == "Logged"
+                df = CSV.read("$DATAFOLDER/chargeenergy.csv", DataFrame)
+                cc = Matrix(df) 
+                cc[cc .< 0] .= 0
+            elseif scenarioEV == "Toymodel"
+                cct, cars = read_toymodel_charging()
+                cc = cct[:,:,regnr]  
             end
 
-            hh, ap = loadHDF5("residentialdemand_randomized", "HHLoadProfile", "APTLoadProfile")
-            DemandHH = add_shifted_profiles(hh; periods=12, weeks=1)    # makes 20*(2*12+1)*3 = 1500 profiles > max 1120 CustomersPerTransformer
-            DemandAP = add_shifted_profiles(ap; periods=12, weeks=1)    # makes 15*(2*12+1)*3 = 1125 profiles > max 1120 CustomersPerTransformer
-            DemandEV = add_shifted_profiles(cc; periods=0, weeks=1)     # makes 426*3 = 1278 profiles > max 962 carsperHH*CustomersPerTransformer
+            cc .*= 1000 * SLOTS_PER_HOUR # convert to W
+
+            hh, ap = loadHDF5("residentialdemand", "HHLoadProfile", "APTLoadProfile") # kWh per 15 min
+            hh .*= 1000 * SLOTS_PER_HOUR # convert to W
+            ap .*= 1000 * SLOTS_PER_HOUR
+
+            DemandHH = hh                                               # number of profiles must exceed max CustomersPerTransformer
+            DemandAP = ap                                               # number of profiles must exceed max CustomersPerTransformer
+            DemandEV = add_shifted_profiles(cc; periods=0, weeks=2)     # expands EV profiles 5x; total must exceed max carsperHH*CustomersPerTransformer
 
             h5open("$DATAFOLDER/profile_coincidences_$scenarioEV$region.h5", "w") do file
                 println("$scenarioEV $region profilesHH...")
@@ -486,7 +528,7 @@ function save_profile_aggregations(scenarios=["BaseDirect", "BaseSmart", "BaseV2
                 x = 0; GC.gc()
                 println("$scenarioEV $region profilesEV...")
                 @time x = randomize_profile_aggregations(DemandEV, profilenumbers, n; seed=25)
-                file["/profilesEV", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x ./ profilenumbers'   # coincidence (so divide by profilenumbers after summing to get mean)
+                file["/profilesEV", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x ./ profilenumbers[1:size(x,2)]'   # coincidence (so divide by profilenumbers after summing to get mean)
             end
         end
     end
@@ -510,16 +552,29 @@ function randomize_profile_aggregations(profiles, num_aggregates, n; seed=23)
     return aggprofiles
 end
 
-"Expand the number of available 10-minute profiles by adding timeshifted profiles (e.g. +/- 2 hours, +/- 1 week)."
+"Expand the number of available 15-minute profiles by adding timeshifted profiles (e.g. +/- 2 hours, +/- 1 week)."
 function add_shifted_profiles(profilemat; periods, weeks)
     nperiods, nprofiles = size(profilemat)
     combos = [(profile, period, week) for profile = 1:nprofiles for period = -periods:periods for week = -weeks:weeks]
     new_profilemat = zeros(nperiods, length(combos))
     for (i, combo) in enumerate(combos)
         profile, period, week = combo
-        shift = period + week * 24 * 7 * 6
+        shift = period + week * 24 * 7 * SLOTS_PER_HOUR
         indexes = circshift(1:nperiods, shift)
         new_profilemat[:, i] .= profilemat[indexes, profile]
     end
     return new_profilemat
+end
+
+function read_toymodel_charging()
+    df = CSV.read("$DATAFOLDER/Test_2_74_yes_15_min_2024.csv", DataFrame)
+    cars = unique(df.trsp)
+    nt, nc, np = SLOTS_PER_YEAR, length(cars), 4
+    toymodel_charge = zeros(nt, nc, np)
+    i = 1
+    for t = 1:nt, c = 1:nc, p = 1:np
+        toymodel_charge[t,c,p] = df.value[i]   # kWh/15min
+        i += 1
+    end
+    return toymodel_charge, cars
 end
