@@ -22,17 +22,8 @@ function getpop()
     select!(gdf, [:geometry, :Ruta, :Pop])
     rename!(gdf, [:geometry, :cellid, :pop])
 
-    # Ruta/cellid refers to the lower left corner of each cell, so use the center to determine parent DeSO & municipality.
-    #
-    # julia> Gridmodel.Rasters.GeoInterface.coordinates(pp[1000,1])
-    # 1-element Vector{Vector{Vector{Float64}}}:
-    #  [[749000.0, 7.204e6], [749000.0, 7.205e6], [750000.0, 7.205e6], [750000.0, 7.204e6], [749000.0, 7.204e6]]
-    #
-    # julia> pp[1000,:].Ruta
-    # "7490007204000"
-    #
-    # julia> Gridmodel.Rasters.GeoInterface.extent(pp[1000,1])
-    # Extent(X = (749000.0, 750000.0), Y = (7.204e6, 7.205e6))
+    # Ruta/cellid refers to the lower left corner of each cell (e.g. "7490007204000" = x 749000, y 7204000), so use
+    # the center to determine parent DeSO & municipality.
 end
 
 """Read and merge GeoDataFrames of 1 km population and DeSO boundaries.
@@ -89,10 +80,6 @@ function getdesoraster()
     dfdeso.area_km2 = Rasters.GeoInterface.area.(dfdeso.geometry) / 1e6
     swe = rasterizeSWEREF99(dfdeso, :geometry)
     return swe, dfdeso
-    # colorindex = repeat(1:8, 748)
-    # colors = copy(swe)
-    # colors[swe .> 0] .= colorindex[colors[swe .>0]]
-    # return swe, colors, dfdeso
 end
 
 """Rasterize a SWEREF99 GeoDataFrame using center points of our 1 km grid squares.
@@ -110,7 +97,6 @@ end
     between coordinate limits `xlim` and `ylim` (i.e. Tuples in format (xmin, xmax)),
     spaced by `interval` and using coordinate system `crs`. Return a Raster."""
 function rasterize_geovector(gv, xlim, ylim, interval, crs; T=UInt32, missingval=UInt32(0))
-    # x, y = values(ext)
     dimz = X(xlim[1]:interval:xlim[2]; mode=Projected(; sampling=Points(), crs)),
         Y(ylim[1]:interval:ylim[2]; mode=Projected(; sampling=Points(), crs))
     raster = Raster(zeros(T, dimz); missingval)
@@ -120,11 +106,6 @@ function rasterize_geovector(gv, xlim, ylim, interval, crs; T=UInt32, missingval
     return raster
 end
 
-
-# getcoords(point) = (GI.getcoord(point,1), GI.getcoord(point,2))
-# centercoords(geometry) = getcoords(GI.getpoint(GI.getgeom(geometry, 1), 1)) .+ 500
-# centerpoint(geometry) = AG.createpoint(centercoords(geometry))
-# centerintersects(p1, p2) = GI.intersects(centerpoint(p1), p2)
 
 """aggregate_extents(gv)
     Calculate extent of the geovector `gv` by aggregating extents of its individual polygons."""
@@ -144,7 +125,6 @@ function gridmap(df, rows, z)
     dd, zz = df[rows, :], z[rows]
     coords = decode_coords(dd.cellid)
     xlim, ylim = extrema(coords[:,1]), extrema(coords[:,2])
-    # xx, yy = range(xlim..., step=1000), range(ylim..., step=1000)
     xlen, ylen = coordindex(xlim[2], xlim), coordindex(ylim[2], ylim)
     rr = zeros(ylen, xlen)
     for (i, row) in enumerate(eachrow(dd))
@@ -217,15 +197,8 @@ function buildDESOdata()
     cars, pph, ppc, households, dwellings = readdesostats(2021)
     @assert all(dfdeso.deso .== cars.deso)
 
-    # sanity checks:
-    # sum(dwellings.missing) / sum(dwellings.total) # 0.00012, so very little dwelling data missing
-    # sum(pph.missing) / sum(pph.total)             # 0.02469, but enough missing here to throw off house/apt stats
-    # sum(pph.other + pph.special) / sum(pph.total) # 0.031, so more people in weird housing types
-    # sum(ppc.missing) / sum(ppc.total)             # 0.02477, very similar but not identical
-    # all(pph.total .== ppc.total)                  # true, so totals per DeSO add up
-    # qq = households.total ./ dwellings.total      # these should be quite similar
-    # extrema(qq)                                   # (0.40, 2.43), so some DeSO differ a lot
-    # sum(qq .< 0.8 .|| qq .> 1.25)                 # 101, so only 101/5984 differ more than 20%
+    # Data quality: dwelling data is almost complete; about 2.5% of persons lack house type (pph) or contract type (ppc),
+    # which is why ppc values are scaled up by `missingfix` below.
 
     dfdeso.pop .= pph.total
     dfdeso.cars .= cars.traffic
@@ -248,10 +221,6 @@ function buildDESOdata()
     dfdeso.popperhouse[dfdeso.houses.==0] .= 0
     dfdeso.popperapt2[dfdeso.apts.==0] .= 0
     dfdeso.popperhouse2[dfdeso.houses.==0] .= 0
-    # mean_aptpop = mean(dfdeso.popperapt[dfdeso.popperapt .> 0])
-    # mean_housepop = mean(dfdeso.popperhouse[dfdeso.popperhouse .> 0])
-    # dfdeso.popperapt[dfdeso.popperapt.==0 .&& dfdeso.apts .> 0] .= mean_aptpop
-    # dfdeso.popperhouse[dfdeso.popperhouse.==0 .&& dfdeso.houses .> 0] .= mean_housepop
 
     dfdeso.fracAP .= dfdeso.apts ./ (dfdeso.houses + dfdeso.apts)
     dfdeso.fracAP_pw .= (ppc.rental + ppc.tenantowned) ./ (ppc.owner + ppc.rental + ppc.tenantowned)
@@ -260,30 +229,13 @@ function buildDESOdata()
     dfdeso.pop_in_houses = dfdeso.pop .* (1 .- dfdeso.fracAP_pw)
     dfdeso.pop_in_apts = dfdeso.pop .* dfdeso.fracAP_pw
 
-    # more checks:
-    # sum(ppc.owner.*missingfix) / sum(dwellings.owner)     # roughly 2.69 persons/house nationally
-    # sum(pph.single) / sum(dfdeso.houses)                  # ... but 2.8 persons/house using other stats
-    # (sum(ppc.rental.*missingfix) + sum(ppc.tenantowned.*missingfix)) / (sum(dwellings.rental) + sum(dwellings.tenantowned))
-    #                                                       # roughly 1.67 persons/apt nationally
-    # sum(pph.multi) / sum(dfdeso.apts)                     # ... but 1.4 persons/house using other stats
-    #
-    # n_apts1 = dfdeso.fracAP.*(dfdeso.apts + dfdeso.houses)
-    # n_apts2 = dfdeso.fracAP_pw.*dfdeso.pop./dfdeso.popperapt      # identical except for NaNs
-
-    println("There are also DeSO stats for population sliced by age, gender, birthplace, etc.")
-    println("There are also DeSO stats for income and type of work (sliced by sector).")
-    println("\nShould we use fracAP_pw or fracAP_pw2?")
-
-    # colnames = [:deso, :kommunnamn, :lannamn, :cars, :pop_in_houses, :pop_in_apts]
-    # newnames = [:deso, :munic, :region, :desocars, :desopop_in_houses, :desopop_in_apts]
-    # df = innerjoin(dfpop, dfdeso[!, colnames], on=:deso)
-    # rename!(df, Dict(c => n for (c,n) in zip(colnames, newnames)))
+    # The two definitions (popperhouse/popperapt from contract type, popperhouse2/popperapt2 from house type) give
+    # somewhat different persons per dwelling nationally.
 
     df = innerjoin(dfpop, dfdeso[!, [:deso, :kommunnamn, :lannamn, :popperapt, :popperhouse]], on=:deso)
     rename!(df, Dict(:kommunnamn => :munic, :lannamn => :region))
 
-    # THESE COMBINED CELL STATS ARE APPROXIMATE ONLY!! (Because they assume each cell is allocated to a single DeSO)
-    # calculate and insert column :area_ncells in dfdeso
+    # Insert column :area_ncells in dfdeso.
     gdf = DataFrames.groupby(df, :deso, sort=true)
     gdf_rows = DataFrames.combine(gdf, nrow => :area_ncells, :pop => sum)
     leftjoin!(dfdeso, gdf_rows, on=:deso)
@@ -414,7 +366,10 @@ end
 
 """readgeodata(selectcells, gridarea):
 
-Returns a DataFrame (114799 x 15), Swedish 1 km cells in rows, important columns: pop, carsperHH, fracAP."""
+Returns a DataFrame of $DATAFOLDER/geodata_20261102_cars.csv, Swedish 1 km cells in rows, important columns: pop,
+houses, apts (not whole numbers), fracAP, cars_per_house, cars_per_apt. In this file non-zero cars_per_house is at
+least 0.3 and cars_per_apt at least 0.1. Cells with population but less than half a dwelling are dropped: they would
+have no customers (`get_celldata` rounds houses + apts)."""
 function readgeodata(selectcells::String, gridarea="", cellids=Int[])
     if isempty(gridarea)
         text = ""
@@ -424,9 +379,13 @@ function readgeodata(selectcells::String, gridarea="", cellids=Int[])
         gridnumber = parse(Int, gridarea[3])
     end
 
-    println("    loading cell geodata$text...")
-    df = CSV.read("$DATAFOLDER/geodata_DESO_roofs_new_cars.csv", DataFrame)
-    
+    df = CSV.read("$DATAFOLDER/geodata_20261102_cars.csv", DataFrame)
+    nodwellings = (df.pop .>= 1) .& (round.(Int, df.houses .+ df.apts) .== 0)
+    if any(nodwellings)
+        println("Geodata: $(count(nodwellings)) cells with population but no customers dropped (population $(sum(df.pop[nodwellings]))).")
+        df = df[.!nodwellings, :]
+    end
+
     if selectcells == "cells"
         ii = indexin(cellids, df.cellid) |> sort
         dfgeo = df[ii, :]
@@ -496,15 +455,16 @@ function get_charge_samples!(k, average_charge, charge)
 end
 
 function save_profile_aggregations(scenarios=["Logged", "Toymodel"]; n=100)
-    # Runtime 22 + 17 + 51 seconds on laptop
     (; profilenumbers) = getparams(2, 3)
 
     hh, ap = loadHDF5("residentialdemand", "HHLoadProfile", "APTLoadProfile") # kWh per 15 min
     hh .*= 1000 * SLOTS_PER_HOUR    # convert to W
     ap .*= 1000 * SLOTS_PER_HOUR
 
-    DemandHH = hh       # number of profiles must exceed max CustomersPerTransformer
-    DemandAP = ap       # number of profiles must exceed max CustomersPerTransformer
+    # Enough household profiles for the largest transformer area, so no time-shifted copies are needed.
+    # Older aggregation, not used by the building model (which takes buildings from the building pool).
+    DemandHH = hh
+    DemandAP = ap
 
     h5open("$DATAFOLDER/profile_aggregations_households.h5", "w") do file
         println("profilesHH...")
@@ -558,7 +518,7 @@ function save_profile_aggregations(scenarios=["Logged", "Toymodel"]; n=100)
             for (regnr, region) in enumerate(regions)
                 println("profilesEV $scenarioEV $region...")
                 cc = chargedata[:, :, regnr] * 1000 * SLOTS_PER_HOUR    # convert to W
-                DemandEV = add_shifted_profiles(cc; periods=0, weeks=2)     # expands EV profiles 5x; total must exceed max carsperHH*CustomersPerTransformer
+                DemandEV = add_shifted_profiles(cc; periods=0, weeks=2)     # 5 copies per profile (+/- 2 weeks), enough for the largest transformer area
 
                 @time x = randomize_profile_aggregations(DemandEV, profilenumbers, n; seed=25)
                 file["/$region", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x ./ profilenumbers[1:size(x,2)]'   # coincidence (so divide by profilenumbers after summing to get mean)

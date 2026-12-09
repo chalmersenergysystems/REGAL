@@ -5,15 +5,22 @@ using ProgressMeter, TimerOutputs, CSV, MAT, Combinatorics
 export runmodel, readrun, readbatch, daymatrix, DataFrame
 
 include("dataconversion.jl")
+include("manors_profiles.jl")
 include("inputdata.jl")
 include("networkmodel.jl")
 
 
+# gridarea ("SE1" ... "SE4") restricts the run to the cells of one price area; with house profiles per price area and
+# gridarea="", each cell uses the profiles of its own area. buildingpoolname: the (area-independent) building pool file
+# made by `save_building_pool` (default: apartments filtered to ~5% electrically heated, logged EVs with grid-side
+# charging energy).
 function runmodel(selectcells="city", profilename="Logged", shareEV=1, sharePV_HH=1, sharePV_AP=1;
-                runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[])
-    
-    datasets = readdatasets(selectcells, profilename, cellids)
+                runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[],
+                gridarea="", buildingpoolname="building_pool")
+
+    datasets = readdatasets(selectcells, profilename, cellids; gridarea, buildingpoolname)
     (; dfgeo) = datasets
+    selectcells = datasets.selectcells      # includes the price area if gridarea is given (for output file names)
 
     # If sharePV_HH or sharePV_AP are Dicts, map them to vectors based on the municipality of each cell
     if sharePV_HH isa AbstractDict
@@ -80,12 +87,20 @@ end
 function singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cell, save, seed, batchname)
     (; dfgeo) = datasets
     params = getparams(2, 3)
-    
+
     resultnames = [:Pop_density, :Pop_type, :nBranches, :CustomersCalc, :CustomersInitial, :CustomersPerKm,
                     :CustomersPerTransformer, :NumberOfTransformers, :TrCap, :AVGEnergy, :LLVMax,
                     :maxZearth, :Cable1, :Cable2, :Cable3, :Cable4, :Cable5, :nCab1, :nCab2, :nCab3, :nCab4, :nCab5,
-                    :TransformerDemand, :meanCableDemand, :minVoltage, :maxVoltage, :max_deltaPower, :annual_common_load, :annual_residential_load, :annual_PV_production, :tot_PV_installations, :PV_sites, :total_EVs,
-                    :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]
+                    :TransformerDemand, :meanCableDemand, :minVoltage, :maxVoltage, :max_deltaPower, :annual_common_load, :annual_residential_load, :annual_EV_load, :annual_PV_production, :tot_PV_installations, :PV_sites, :total_EVs, :total_houses, :total_apts,
+                    :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any, iterationnames..., :area_factor, :area_factor_apt]
+    if params.area_factor_levels > 0                # fixed area-factor levels: per-level statistics as extra columns
+        nlev = length(params.af_level_weights)
+        iterations_per_cell % nlev == 0 || error("fixed area-factor levels: iterations_per_cell ($iterations_per_cell) must be a multiple of the number of levels ($nlev)")
+        append!(resultnames, levelnames(nlev))
+        println("Area factor at $nlev fixed levels, $(iterations_per_cell ÷ nlev) years each: weights ",
+                round.(params.af_level_weights, digits=5), ", house factors ", round.(params.af_level_house, digits=4),
+                ", apartment factors ", round.(params.af_level_apt, digits=4))
+    end
 
     nresults = length(resultnames)
     ncells = size(dfgeo, 1)
@@ -93,19 +108,27 @@ function singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cel
 
     p = 5
     cablevars = (; cable_R=zeros(p), cable_X=zeros(p), nCables=zeros(Int, p), ixCable=zeros(Int, p), Cable=zeros(Int, p), Z_earth=zeros(p+1))
-    preallocated_arrays = (; ToTCost=zeros(18000, length(params.TransformerCap)), violations_days=zeros(Int, 365, p),
-        violations_hours=zeros(Int, 24, p), totalviolations_days=zeros(Int, 365, p), totalviolations_hours=zeros(Int, 24, p),
-        cablevars)
+    # number of precomputed combinations per aggregate: taken from the files (all must have at least ncombos)
+    houseEV0 = first(values(datasets.houseprofiles)).EV0
+    len_t = size(houseEV0, 1)
+    ncombos = minimum([size(houseEV0, 3); [size(pv, 3) for pv in datasets.profilesPV]])
+    # violating steps per day of year / hour of day: Float64 so that years can be weighted (fixed area-factor levels)
+    preallocated_arrays = (; violations_days=zeros(365, p),
+        violations_hours=zeros(24, p), totalviolations_days=zeros(365, p), totalviolations_hours=zeros(24, p),
+        cablevars, buildingload=zeros(Float32, len_t, p+1, ncombos),      # aggregated buildings per segment (+1 for remaining customers at transformer)
+        buildingload_noEV=zeros(Float32, len_t, p+1, ncombos),           # apartment-only part (incl. common areas) of the same buildings
+        buildingcommon=zeros(p+1, ncombos),                              # annual common-area energy of each building combination [kWh]
+        rindex=zeros(Int32, p+1, iterations_per_cell, 5),                # per-cell combination indexes (segment, iteration, HH_EV0/HH_EV1/HH_EV2/buildings/PV)
+        nsmall=zeros(Int32, p+1, iterations_per_cell, 3),                # number of individually drawn houses (segment, iteration, class)
+        unitidx=zeros(Int32, MAX_HOUSES_DRAWN, p+1, iterations_per_cell, 3),   # which individual houses
+        iterstats=zeros(iterations_per_cell, 14))                      # per-iteration statistics (see summarize_iterations!)
     threaded_preallocated = [deepcopy(preallocated_arrays) for i=1:Threads.nthreads()+1]
-
-    Random.seed!(seed)
-    random_index_100 = stack(random_indices(100, 6, iterations_per_cell) for i=1:4; dims=3)   # (nprofiles in profile_coincidences, nsegments+1, iterations_per_cell), +1 segment for load from remaining customers at transformer
 
     println("Iterating over $ncells cells, with $iterations_per_cell random combinations of aggregated profiles per cell.")
     progressbar = Progress(ncells, 1)
     @time Threads.@threads for cell in 1:ncells
         thr = Threads.threadid()
-        preallocated = (; threaded_preallocated[thr]..., random_index_100)
+        preallocated = (; threaded_preallocated[thr]..., ncombos, seed)     # seed for the per-cell random draws
         cell_sharePV_HH = sharePV_HH isa AbstractVector ? sharePV_HH[cell] : sharePV_HH
         cell_sharePV_AP = sharePV_AP isa AbstractVector ? sharePV_AP[cell] : sharePV_AP
         results[:, cell] = networkmodel!(cell, shareEV, cell_sharePV_HH, cell_sharePV_AP, iterations_per_cell, preallocated, datasets, params)
@@ -120,6 +143,7 @@ function singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cel
     df = DataFrame(results', resultnames)
     intcolumns = [1:5; 7:9; 13:22]
     df[!, intcolumns] .= Int.(df[!, intcolumns])
+    df.cellid = dfgeo.cellid            # exact cell id (Float32 results cannot hold 13-digit ids), for postprocessing
     avgviolations_days, avgviolations_hours = viol_days/iterations_per_cell, viol_hours/iterations_per_cell
 
     if save

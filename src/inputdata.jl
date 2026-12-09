@@ -2,14 +2,18 @@ using DataFrames, HDF5, H5Zzstd, Statistics, Dates
 
 export readdatasets, getparams
 
-"""readdatasets(selectcells="all"): Read large input datasets from $DATAFOLDER folder to a NamedTuple."""
-function readdatasets(selectcells="all", profilename="", cellids=Int[])
-    dfgeo = readgeodata(selectcells, "", cellids)
-    
-    profilesHH, profilesAP = loadHDF5("profile_aggregations_households", "HH", "AP")
-    profiles_evs = loadHDF5("profile_aggregations_EV_$profilename")
-    profilesPV = loadHDF5("profile_aggregations_PV") 
-    profileCommonArea = Float32.(CSV.read("$DATAFOLDER/common_area_profile_normalized.csv", DataFrame).shape)   # single 35040-row shape, fractions summing to 1.0
+"""readdatasets(selectcells="all", profilename="", cellids=Int[]; gridarea="", buildingpoolname):
+Read large input datasets from $DATAFOLDER folder to a NamedTuple. `gridarea` ("SE1" ... "SE4") restricts the cells
+to one price area (only that area's house profiles are then loaded)."""
+function readdatasets(selectcells="all", profilename="", cellids=Int[]; gridarea="", buildingpoolname="building_pool")
+    dfgeo = readgeodata(selectcells, gridarea, cellids)
+
+    # MANORS profiles, EV charging already included: aggregated houses with 0, 1 and 2 EVs (per price area, or one set for
+    # all cells), with their household-only parts, and a pool of whole buildings (the same for all areas)
+    houseprofiles = load_house_aggregations(profilename, dfgeo.gridarea)
+    buildingpool = load_building_pool(buildingpoolname)
+    profilesPV = loadHDF5("profile_aggregations_PV")
+    profileCommonArea = Float32.(CSV.read(COMMON_AREA_FILE, DataFrame).shape)   # single 35040-row shape, fractions summing to 1.0
 
     # Store index lookups for hour of day and day of year (assume not a leapyear and first period at midnight)
     # year = len_coin == 52560 ? 2021 : 2020
@@ -22,7 +26,24 @@ function readdatasets(selectcells="all", profilename="", cellids=Int[])
     cmax = maximum.(allcablecombos)
     cablecombos = [allcablecombos[cmax .== i] for i = 1:20]     # store them in a vector indexed by max number of cables in a segment
 
-    return (; dfgeo, profilesHH, profilesAP, profiles_evs, profilesPV, profileCommonArea, hourindex, dayindex, selectcells, profilename, cablecombos)
+    selectcells = isempty(gridarea) ? selectcells : "$(selectcells)_$gridarea"     # used in output file names
+    return (; dfgeo, houseprofiles, buildingpool, profilesPV, profileCommonArea, hourindex, dayindex, selectcells, profilename, cablecombos)
+end
+
+"""area_factor_level_table(bounds, sigma) -> (weights, factors)
+Slices of a standard normal z cut at `bounds` (sorted; outer slices open to -Inf / Inf): weight = probability of the
+slice, factor = mean of exp(sigma z - sigma^2/2) over the slice (factor 1 for sigma = 0). By numerical integration
+(Simpson, z truncated at +-12), accurate to ~1e-12; weights sum to 1 and the weighted factors to 1."""
+function area_factor_level_table(bounds, sigma)
+    edges = [-12.0; bounds; 12.0]
+    phi(z) = exp(-z^2 / 2) / sqrt(2pi)
+    function simpson(f, a, b, n=20000)
+        h = (b - a) / n
+        return h / 3 * (f(a) + f(b) + 4sum(f(a + (2k - 1) * h) for k = 1:n÷2) + 2sum(f(a + 2k * h) for k = 1:n÷2-1))
+    end
+    w = [simpson(phi, edges[j], edges[j+1]) for j = 1:length(edges)-1]
+    f = [simpson(z -> exp(sigma * z - sigma^2 / 2) * phi(z), edges[j], edges[j+1]) for j = 1:length(edges)-1] ./ w
+    return w, f
 end
 
 "getparams(voltagelevel, transformersize): Read all input parameters into a convenient NamedTuple for passing numerical data around."
@@ -37,21 +58,43 @@ function getparams(voltagelevel, transformersize)
     Xgrid = Zgrid / sqrt(1 + RXratio^2)
     Rgrid = Xgrid * RXratio
 
-    # Transformer sizing    
-    lowerPopLimTrMargin = 50 #Upper population limit for using low population Transformer margin value
-    higherPopLimTrMargin = 500 #Lower population limit for starting to use high population Transformer margin value
-    trMarginHighPop = 1.5 # transformer margin in high population areas
-    trMarginLowPop = 1.5 # transformer margin in low population areas
+    # Transformer sizing: needed capacity = margin x Velander load of the customers per transformer. Calibrated on DSO
+    # station loading in mainly residential cells: 1.7 up to 20 customers, 1.2 above, 1.5 in apartment cells (apartment
+    # share >= 0.8). The grid is dimensioned for residential load only.
+    trMargin_small = 1.7
+    trMargin_large = 1.2
+    trMargin_small_max_customers = 20
+    trMargin_apt = 1.5
 
     # Parameters originally defined in network_model_EV.m 
     Design_Z = 0.65         # Maximum earth loop impedance in Swedish distribution grids
     Design_voltage = (lower=0.95, upper=1.05)    # Design voltage
 
-    AptBuilding_share = 1.25                # https://www.sciencedirect.com/science/article/pii/S0378778811005019#fig0010
     avgEnergyHouse = factor * 18.558 * 1000   # Average annual electricity consumption for house in Sweden with direct electric heating, Zimmermann, 18.558 familj m eluppvärmning, utan eluppvärmning 8.416
-    avgEnergyApt = factor * 2.404 * 1000 * AptBuilding_share    # Zimmermann, 6 high average annual energy use of apartment
-    energy_per_building = 1764.7   # kWh/year, per apt building, independent of size (elevators, stairwell lighting, ventilation)
-    energy_extra_per_apt = 205.9    # kWh/year, per apt in the building
+    # Apartment sizing energy = simulated apartment load (~2,350 kWh) + common areas (1,200 kWh, below)
+    avgEnergyApt = factor * 3550.0
+    # Common-area electricity of apartment buildings (fans, pumps, elevators, common lighting): measured 7-30 kWh/m2
+    # and year (Bagge, SBUF 11547, 2008; Freiholtz, UPTEC ES09 031, 2009); 1,200 kWh per apartment (~18 kWh/m2 at 68 m2).
+    energy_per_building = 0.0      # kWh/year per apt building
+    energy_extra_per_apt = 1200.0  # kWh/year per apartment
+
+    # Consumption factor: areas differ persistently in household consumption (heating type, house size). A standard
+    # normal z gives a lognormal factor exp(sigma z - sigma^2/2) (mean 1) on the household load of the cell's houses and
+    # apartment buildings, not on EV charging; grid design not affected. 0 = off. Sigma calibrated on the spread of DSO
+    # station loading in mainly residential cells.
+    area_factor_sigma_house = 0.3
+    area_factor_sigma_apt = 0.2
+    # true: a new z in every iteration (simulated year); false: one z per cell for all iterations.
+    area_factor_per_iteration = true
+    # 1: fixed levels instead of random z (overrides area_factor_per_iteration). The z axis is cut at
+    # area_factor_level_bounds into levels with weight = probability and factor = mean lognormal factor in the slice.
+    # A cell's iterations are split into equal blocks, one per level (iterations a multiple of the number of levels).
+    # Per-level results in columns <name>_L1 ... <name>_Ln; overall columns are weighted over the levels.
+    # Paper: 9 levels x 112 years (1,008 iterations), bounds narrow in the upper tail where reinforcement comes from.
+    area_factor_levels = 0
+    area_factor_level_bounds = [-0.5, 0.5, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75]
+    af_level_weights, af_level_house = area_factor_level_table(area_factor_level_bounds, area_factor_sigma_house)
+    _, af_level_apt = area_factor_level_table(area_factor_level_bounds, area_factor_sigma_apt)
 
     # Velander coefficients
     k2_House = (0.025 + 0.05) / 2
@@ -85,26 +128,50 @@ function getparams(voltagelevel, transformersize)
     Z_TransformerR = [0.000635481, 0.000687407, 0.000848114120254821, 0.000987029, 0.001125944, 0.001279981, 0.00148841681507050, 0.00173793, 0.002096557, 0.00251028652976876,0.003434074, 0.00492770793724613, 0.00776114000116266, 0.011329575, 0.0202385770250776,0.028643915, 0.0404771540501553, 0.080327]
     Z_TransformerX = [0.005616973, 0.005935247, 0.00763302708229339, 0.008012082, 0.008391136, 0.009181162, 0.0119073345205640, 0.012122, 0.012337, 0.0125514326488438, 0.018351076, 0.0197108317489845, 0.0310445600046506, 0.042407125, 0.0607157310752329, 0.081303087, 0.121431462150466, 0.167632882]
 
+    # Smallest transformer size 50 kVA: DSOs use standard sizes even for a few customers
+    min_transformer_size = 50
+    keep = TransformerCap .>= min_transformer_size
+    TransformerCap, TransformerCost, Transformer_Impedance, Z_TransformerR, Z_TransformerX =
+        (x[keep] for x in (TransformerCap, TransformerCost, Transformer_Impedance, Z_TransformerR, Z_TransformerX))
+
+    # Grid design rules calibrated against DSO data (transformers and capacity per cell, station loading, cable lengths).
+    # Number of transformers per cell: customers per transformer = k x sqrt(customers in the cell).
+    customers_per_transformer_k = 3.0
+    # Smallest transformer 100 kVA, but 50 kVA in a fixed third of the cells (draw per cell id).
+    min_transformer_standard = 100
+    share_min_transformer_50 = 1 / 3
+    # Smallest cable in the cable design: index into CableCapacity, 4 = Al50
+    min_cable_index = 4
+    # Design current (main fuse x Velander coincidence) multiplied by this margin when choosing cables
+    cable_design_margin = 1.1
+    # Service cable resistance per customer [ohm]: houses ~113 m at 1.23 ohm/km; apartments share the building service.
+    # Used in the design voltage check and the simulated voltage, not in the earth-loop and fuse-tripping checks.
+    service_R_house = 0.139
+    service_R_apt = 0.017
+
     profilenumbers = [1,2,3,4,5,6,7,8,9,10,12,14,16,18,20,25,30,35,40,45,50,60,70,80,90,100,120,140,160,180,200,250,300,350,400,450,500,600,700,800,900,1000,1200]
 
     # Return all parameters as a NamedTuple, so they can be accessed by e.g. params.voltageLimit, or by unpacking to variables.
     return (; voltageLimit, thermallimit, factor, Xgrid, Rgrid, Design_Z, Design_voltage, profilenumbers, maxfuse,
-        avgEnergyHouse, avgEnergyApt, energy_per_building, energy_extra_per_apt, k2_House, k1_House, k2_Apt, k1_Apt, TransformerCap, TransformerCost,
-        PowerFactorX, PowerFactor, tripping_factor, Ufn, Vn, Transformer_Impedance, CableCapacity, fuses_tripping_size, lowerPopLimTrMargin, higherPopLimTrMargin,
-        targetFuseRatings, Z_lineR_list, Z_lineX_list, targetLineImpedance, Z_TransformerR, Z_TransformerX, trMarginHighPop, trMarginLowPop)
+        avgEnergyHouse, avgEnergyApt, energy_per_building, energy_extra_per_apt, area_factor_sigma_house, area_factor_sigma_apt, area_factor_per_iteration,
+        area_factor_levels, area_factor_level_bounds, af_level_weights, af_level_house, af_level_apt, k2_House, k1_House, k2_Apt, k1_Apt, TransformerCap, TransformerCost,
+        PowerFactorX, PowerFactor, tripping_factor, Ufn, Vn, Transformer_Impedance, CableCapacity, fuses_tripping_size,
+        targetFuseRatings, Z_lineR_list, Z_lineX_list, targetLineImpedance, Z_TransformerR, Z_TransformerX,
+        trMargin_small, trMargin_large, trMargin_small_max_customers, trMargin_apt,
+        customers_per_transformer_k, min_transformer_standard, share_min_transformer_50, min_cable_index, cable_design_margin,
+        service_R_house, service_R_apt)
 end
 
 # ---- Common-areas (non-apartment) load profile in residential buildings ----
-# One fixed 15-min, 1-year normalized profile, rescaled per building by N_apt
-# using a fixed + variable energy model.
-
+# One fixed 15-min, 1-year normalized profile (sums to 1); the annual energy comes from getparams
+# (energy_per_building, energy_extra_per_apt). Built from components, each normalized to an annual mean of 1 and
+# weighted by its share of the annual energy (typical composition of property electricity in Swedish apartment
+# buildings: fans dominate, then common lighting and circulation pumps, elevators):
 const COMMON_YEAR = 2023
 const COMMON_LAT_DEG = 59.3              # single representative Swedish latitude
-const AVG_APT_ANNUAL_KWH = 2500          # typical apartment annual consumption
-
-# Calibration anchors: (N_apt, target share of apt total)
-const COMMON_ANCHOR_SMALL = (6, 0.20)
-const COMMON_ANCHOR_LARGE = (40, 0.10)
+const COMMON_SHARES = (fans=0.50, lighting=0.20, pumps=0.15, elevators=0.10, other=0.05)
+# Shape file read by readdatasets: export_common_area_shape(...; smooth_hours=2) (2-hour moving average)
+const COMMON_AREA_FILE = "$DATAFOLDER/common_area_profile_smoothed.csv"
 
 function sunrise_sunset_hours(lat_deg, day_of_year)
     lat = deg2rad(lat_deg)
@@ -114,62 +181,57 @@ function sunrise_sunset_hours(lat_deg, day_of_year)
     return 12 - day_length / 2, 12 + day_length / 2
 end
 
-function build_common_area_shape()
+"""Common-area shape (sums to 1). `smooth_hours` > 0: centred moving average over that many hours (circular, so the
+annual energy and the year-end are unchanged) to remove the on/off steps of the components."""
+function build_common_area_shape(; smooth_hours=0)
     times = collect(DateTime(COMMON_YEAR, 1, 1):Minute(15):DateTime(COMMON_YEAR + 1, 1, 1) - Minute(15))
     raw = map(times) do t
         hour = Dates.hour(t) + Dates.minute(t) / 60
         occ = dayofweek(t) >= 6 ? 0.6 : 1.0
         sunrise, sunset = sunrise_sunset_hours(COMMON_LAT_DEG, dayofyear(t))
         dark = hour < sunrise || hour > sunset
-        lighting = dark ? 0.35 + 0.65 * occ : 0.06
-        ventilation = (6 <= hour < 22) ? 1.0 : 0.8
+        lighting = dark ? 0.35 + 0.65 * occ : 0.06                           # common lighting, mainly when dark
+        fans = (6 <= hour < 22) ? 1.0 : 0.85                                 # ventilation, slightly reduced at night
+        # circulation pumps: heating season (max mid-January, ~0 mid-July) on top of year-round hot-water circulation
+        pumps = 0.3 + 0.7 * max(0.0, cos(2π * (dayofyear(t) - 15) / 365))
         elevator = (exp(-0.5 * ((hour - 7.5) / 1.2)^2) +
                     exp(-0.5 * ((hour - 18.0) / 1.5)^2) +
                     0.35 * exp(-0.5 * ((hour - 13.0) / 3.0)^2)) * occ
-        (lighting, ventilation, elevator)
+        (fans, lighting, pumps, elevator)
     end
-    lighting = first.(raw)
-    ventilation = getindex.(raw, 2)
-    elevator = getindex.(raw, 3)
-    elevator ./= maximum(elevator)
-    shape = 0.35 .* lighting .+ 0.40 .* ventilation .+ 0.25 .* elevator
+    comps = (fans=getindex.(raw, 1), lighting=getindex.(raw, 2), pumps=getindex.(raw, 3), elevators=getindex.(raw, 4),
+             other=ones(length(times)))
+    shape = sum(COMMON_SHARES[k] .* comps[k] ./ mean(comps[k]) for k in keys(COMMON_SHARES))
+    if smooth_hours > 0
+        h = round(Int, smooth_hours * 60 / 15 / 2)             # half window in 15-min steps
+        n = length(shape)
+        shape = [mean(shape[mod1(i + k, n)] for k in -h:h) for i in 1:n]
+    end
     return shape ./ sum(shape)
 end
 
 # Computed once, reused for every building
 const COMMON_AREA_SHAPE = build_common_area_shape()
 
-# E_common(n_apt) = E_FIXED_KWH + E_VAR_PER_APT_KWH * n_apt, solved from the anchors
-const E_VAR_PER_APT_KWH = let (n1, p1) = COMMON_ANCHOR_SMALL, (n2, p2) = COMMON_ANCHOR_LARGE
-    (p2 * n2 - p1 * n1) * AVG_APT_ANNUAL_KWH / (n2 - n1)
-end
-const E_FIXED_KWH = COMMON_ANCHOR_SMALL[2] * COMMON_ANCHOR_SMALL[1] * AVG_APT_ANNUAL_KWH -
-                    E_VAR_PER_APT_KWH * COMMON_ANCHOR_SMALL[1]
-
-annual_common_energy(n_apt) = max(E_FIXED_KWH + E_VAR_PER_APT_KWH * n_apt, 0.0)
-
-common_area_profile(n_apt) = COMMON_AREA_SHAPE .* annual_common_energy(n_apt)
-
-function export_common_area_shape(path="common_area_profile_normalized.csv")
+"""Write the common-area shape (one column `shape`, sums to 1) to `path`. readdatasets loads COMMON_AREA_FILE, made with
+`smooth_hours=2`."""
+function export_common_area_shape(path="common_area_profile_normalized.csv"; smooth_hours=0)
+    shape = smooth_hours > 0 ? build_common_area_shape(; smooth_hours) : COMMON_AREA_SHAPE
     times = DateTime(COMMON_YEAR, 1, 1):Minute(15):DateTime(COMMON_YEAR + 1, 1, 1) - Minute(15)
     open(path, "w") do io
         println(io, "timestamp,shape")
-        for (t, v) in zip(times, COMMON_AREA_SHAPE)
+        for (t, v) in zip(times, shape)
             println(io, Dates.format(t, "yyyy-mm-dd HH:MM:SS"), ",", v)
         end
     end
     return path
 end
 
-# Run to generate the csv file
-function common_area_report()
-    println("E_FIXED_KWH        = ", round(E_FIXED_KWH, digits=1))
-    println("E_VAR_PER_APT_KWH  = ", round(E_VAR_PER_APT_KWH, digits=1))
-    println("-> annual_common_kWh(n_apt) = $(round(E_FIXED_KWH, digits=1)) + $(round(E_VAR_PER_APT_KWH, digits=1)) * n_apt\n")
-    for n in (6, 14, 40)
-        total = sum(common_area_profile(n))
-        println("N_apt=", lpad(n, 3), "  annual=", lpad(round(Int, total), 7),
-                " kWh  share=", round(100 * total / (n * AVG_APT_ANNUAL_KWH), digits=1), "%")
-    end
-    export_common_area_shape()
+"Print key figures of the common-area shape (peak / mean power, winter / summer) and write the csv file to `path`."
+function common_area_report(path="common_area_profile_normalized.csv")
+    s = COMMON_AREA_SHAPE
+    winter, summer = vcat(1:96*59, 96*334+1:length(s)), 96*151+1:96*243
+    println("peak / mean power: ", round(maximum(s) / mean(s), digits=2), ", winter / summer mean power: ",
+            round(mean(s[winter]) / mean(s[summer]), digits=2))
+    export_common_area_shape(path)
 end

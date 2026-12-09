@@ -1,34 +1,39 @@
 # REGAL
 
 A model of the Swedish (residential) low-voltage power grid estimated using public datasets. The model first dimensions
-the grid based on historical demand and randomly sampled 15-minute full-year electricity demand profiles for houses and
-apartments, then adds demand profiles for electric vehicle charging from a user-selected charging scenario, common-area loads in
-apartment buildings and rooftop solar PV production, and finally calculates resulting thermal, current and voltage violations for cables and transformers.
+the grid for each 1 km cell (transformers, feeders and cables) from the residential customers in the cell, then simulates
+many years of 15-minute load per cell by drawing houses (with 0, 1 or 2 EVs) and apartment buildings (with EV charging and
+common-area loads) from precalculated profile sets, adds rooftop solar PV production, and finally calculates the resulting
+thermal, current and voltage violations for cables and transformers. House profiles with EV charging come from the MANORS
+model, either with logged (unoptimized) charging or with charging optimized under different household power tariffs and
+spot prices.
 
 ## Initial setup
 
-To minimize run times, the model requires precalculated aggregations of random combinations of household, EV charging and PV production profiles. Choose one of the following two options, depending on whether you intend to run the full set of EV charging scenarios (Logged, Toymodel) or just the Logged scenario. Input data files are read from the `data` folder in the repository root. PV production profiles are read per region from `pv_profiles_<region>.csv`.
+To minimize run times, the model reads precalculated profile sets from the `data` folder in the repository root:
 
-```julia
-setup("full")    # To create data for the full set of scenarios
-setup("minimal") # Only creates data for the Logged scenario
-```
+| File | Contents | Made with |
+| --- | --- | --- |
+| `profile_aggregations_houses_Logged.h5` | aggregated and individual house profiles with 0, 1 and 2 EVs, logged charging (all price areas) | `REGALpublic.save_manors_house_aggregations_areas(dir, "Logged")` |
+| `profile_aggregations_houses_<case>_SE<n>.h5` | the same for a tariff case (`"Tariff0"`, `"Tariff2"`, ...), one file per price area | `REGALpublic.save_manors_house_aggregations_areas(dir, case)` |
+| `building_pool.h5` | pool of apartment buildings of different sizes and EV shares | `REGALpublic.save_building_pool()` |
+| `profile_aggregations_PV.h5` | aggregated PV production profiles per region, from `pv_profiles_<region>.csv` | `setup("minimal")` |
+| `common_area_profile_smoothed.csv` | normalized common-area load profile of apartment buildings | `REGALpublic.export_common_area_shape("data/common_area_profile_smoothed.csv"; smooth_hours=2)` |
 
-Also, to speed up repeated runs, the setup function will also combine open GIS data from multiple sources and save a single dataframe of geodata (`geodata_DESO.csv`).
-The model reads cell geodata from `geodata_DESO_roofs_new_cars.csv`, which extends this file with the columns `apt_buildings` (number of apartment buildings) and `avg_roof_area` (average apartment-building roof area, m²) per cell.
+Here `dir` is the folder with the MANORS house aggregates. The building pool combines apartment load profiles
+(`residentialdemand_apts.h5`) with logged EV charging profiles (`chargeenergy.csv`).
 
-The normalized common-area load profile (lighting, ventilation and elevators in apartment buildings) is generated with
-
-```julia
-REGALpublic.export_common_area_shape("data/common_area_profile_normalized.csv")
-```
+The setup function also combines open GIS data from multiple sources and saves a single dataframe of geodata (`geodata_DESO.csv`).
+The model reads cell geodata from `geodata_20261102_cars.csv`, which extends this file with houses and apartments, cars per
+house and per apartment (`cars_per_house`, `cars_per_apt`), the number of apartment buildings (`apt_buildings`) and the
+average apartment-building roof area in m² (`avg_roof_area`) per cell.
 
 ## Running: arguments and defaults
 
 Here is the full set of arguments, along with their default values (if omitted).
 
 ```julia
-df, dfs, dfgeo, dd, hh = runmodel(selectcells="city", profilename="Logged", shareEV=1, sharePV_HH=1, sharePV_AP=1; runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[])
+df, dfs, dfgeo, dd, hh = runmodel(selectcells="city", profilename="Logged", shareEV=1, sharePV_HH=1, sharePV_AP=1; runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[], gridarea="", buildingpoolname="building_pool")
 ```
 
 The outputs: `df` is a DataFrame with one row per 1x1 km cell and one column for each variable. Run `names(df)`
@@ -37,10 +42,14 @@ The third DataFrame `dfgeo` contains cell-level geodata and transformed DeSO-lev
 The outputs `dd` and `hh` are daily and hourly matrices of violations, with
 days of the year or hours of the day in rows and different types of violations in columns, in this order:
 `[voltage_low, voltage_high, transformer, cable, any]`. More specifically, the matrices contain total violations per type
-(in a 15-minute period) over a full year over all 1 km cells, averaged over the random profile combinations evaluated in each cell.
+(in a 15-minute period) over a full year over all 1 km cells, averaged over the simulated years (iterations) in each cell.
 In other words, the sum of violations in all time steps divided by `iterations_per_cell`.
-Besides grid dimensions and violations, `df` also contains the maximum voltage, annual residential, common-area and PV energy,
-and the number of PV installations, PV sites and EVs per cell.
+Besides grid dimensions and violations, `df` also contains the maximum voltage, annual residential, common-area, EV and PV
+energy, the number of houses, apartments, PV installations, PV sites and EVs, and statistics over the simulated years per
+cell: the probability of a year with at least one violating 15-minute step (`prob_<type>`), median and 95th-percentile
+peak transformer load (`peak_med`, `peak_p95`), median and 5th-percentile lowest voltage (`minV_med`, `minV_p05`),
+transformer overload energy, the longest runs of violating steps, the same violations without EV charging, and the median
+increase in peak power caused by EV charging (`increase_med`).
 
 With `vv = df[:, [:viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]] |> Matrix`,
 `sum(vv, dims=1) == sum(dd, dims=1) == sum(hh, dims=1)`. To get the probability of a violation in a 15-minute period, divide
@@ -49,14 +58,16 @@ With `vv = df[:, [:viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_
 | Argument | Valid values | Comment |
 | --- | --- | --- |
 | selectcells | "all", "rural", "urban", "city", "cells" | population density ranges (respectively) 0-Inf, 0-200, 200-1000, 1000-Inf; "cells" runs only the cells listed in `cellids` |
-| profilename | "Logged", "Toymodel" | EV charging scenario; "Toymodel" uses separate EV charging profiles for each price area (SE1-SE4) |
-| shareEV | 0.0 - 1.0 | EV market share of all cars |
+| profilename | "Logged", "Tariff0", "Tariff2", ... | EV charging case: logged charging, or charging optimized under a tariff case (house profiles per price area SE1-SE4) |
+| shareEV | 0.0 - 1.0 | EV share of all cars (scales cars per house and per apartment) |
 | sharePV_HH | 0.0 - 1.0, or a Dict | share of houses with rooftop PV; a Dict maps municipality names to shares (municipalities not in the Dict get 0.14) |
 | sharePV_AP | 0.0 - 1.0, or a Dict | share of usable apartment-building roof area with PV; a Dict maps municipality names to shares (municipalities not in the Dict get 0.02) |
 | runs= | 1 - ?? | number of runs in batch |
 | iterations_per_cell= | integer | number of random profile combinations evaluated per cell |
 | seed= | integer | random seed (0 picks a random seed, which is printed so the run can be reproduced) |
 | cellids= | vector of cell IDs | used with `selectcells="cells"` |
+| gridarea= | "", "SE1" - "SE4" | restrict the run to the cells of one price area ("" = all cells, each using the profiles of its own area) |
+| buildingpoolname= | file name without `.h5` | building pool made by `save_building_pool` |
 | save= | true, false | whether to save each run to disk: a CSV table of cell results and a `.mat` file with the daily and hourly violation matrices |
 | batchname= | any quoted string | placed in the filename to identify separate batch runs so they can be reloaded |
 
@@ -67,7 +78,8 @@ Other (ordinary) arguments also have default values so they are also optional, b
 
 ```julia
 df, dfs, dfgeo, dd, hh = runmodel("city", "Logged", 1.0, 0.0, 0.0, save=false); # single run with EVs and no PV
-df, dfs, dfgeo, dd, hh = runmodel("urban", "Toymodel", 1.0, 0.5, 0.2, save=true, seed=1234); # reproducible single run with EVs and PV
+df, dfs, dfgeo, dd, hh = runmodel("urban", "Tariff2", 1.0, 0.5, 0.2, save=true, seed=1234); # reproducible run with optimized charging and PV
+df, dfs, dfgeo, dd, hh = runmodel("all", "Tariff2", 1.0, 0.0, 0.0, gridarea="SE3"); # only the cells in price area SE3
 df, dfs, dfgeo, dd, hh = runmodel("all", "Logged", 1.0, Dict("<municipality name>" => 0.2), Dict("<municipality name>" => 0.05), runs=10, batchname="test1"); # batch of 10 runs, PV shares per municipality
 ```
 
