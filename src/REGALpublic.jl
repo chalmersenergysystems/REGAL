@@ -2,48 +2,34 @@ module REGALpublic
 
 using ProgressMeter, TimerOutputs, CSV, MAT, Combinatorics
 
-# Time resolution constants 
-const INTERVAL = 15    # minutes                 
-const SLOTS_PER_HOUR = 60 ÷ INTERVAL   
-const SLOTS_PER_DAY = 24 * SLOTS_PER_HOUR
-const SLOTS_PER_YEAR = 365 * SLOTS_PER_DAY
-
 export runmodel, readrun, readbatch, daymatrix, DataFrame
 
 include("dataconversion.jl")
 include("inputdata.jl")
 include("networkmodel.jl")
 
-# In a run like df, dd, hh = runmodel():
-#
-# df[:, :viol_XX] is expected violations (in a 15-minute period) per cell and year
-# dd (or hh) is total expected violations (in a 15-minute period) in all cells per day (or per hour)
-#
-# With vv = df[:, [:viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]] |> Matrix
-# sum(vv, dims=1) .== sum(dd, dims=1) .== sum(hh, dims=1)
-#
-# To get probabilities (not likelihoods!!!) of a violation in a 15-minute period:
-# sum(vv, dims=1)/8760/SLOTS_PER_HOUR .== mean(dd, dims=1)/24/SLOTS_PER_HOUR .== mean(hh, dims=1)/365/SLOTS_PER_HOUR
 
-function runmodel(selectcells="city", coincidence="", shareEV=1;
+function runmodel(selectcells="city", profilename="Logged", shareEV=1, sharePV_HH=1, sharePV_AP=1;
                 runs=1, iterations_per_cell=100, save=true, seed=0, batchname="", cellids=Int[])
-    if isempty(coincidence)
-        coincidencesuffix, usegridareas = "", false
-    elseif coincidence == "Logged"
-        coincidencesuffix, usegridareas = "_$coincidence", false
-    elseif coincidence == "Toymodel"
-        coincidencesuffix, usegridareas = "_$coincidence", true
-    end
-    batchname = isempty(batchname) ? "" : "$batchname "
     
-    dfgeo_all = readgeodata(selectcells, "", cellids)
-    ncells = length(dfgeo_all.pop)
+    datasets = readdatasets(selectcells, profilename, cellids)
+    (; dfgeo) = datasets
+
+    # If sharePV_HH or sharePV_AP are Dicts, map them to vectors based on the municipality of each cell
+    if sharePV_HH isa AbstractDict
+        sharePV_HH = [min(get(sharePV_HH, m, 0.14), 1.0) for m in dfgeo.munic]
+    end
+    if sharePV_AP isa AbstractDict
+        sharePV_AP = [min(get(sharePV_AP, m, 0.02), 1.0) for m in dfgeo.munic]
+    end
 
     seed = (seed > 0) ? seed : rand(1:999999)
     println("\nRandom seed to reproduce this run (or batch): $seed\n")
+    batchname = isempty(batchname) ? "" : "$batchname "
 
     if runs > 1
         avgbatchviolations_days, avgbatchviolations_hours = zeros(Float64, 365, 5), zeros(Float64, 24, 5)
+        ncells = size(dfgeo, 1)
         dfs = summarize()
         dft = DataFrame(zeros(Float32, ncells, 9), names(dfs))
         dft.min_minVoltage .= Inf
@@ -53,10 +39,8 @@ function runmodel(selectcells="city", coincidence="", shareEV=1;
 
         local df
         for i = 1:runs
-            gridtext = usegridareas ? " with separate grid areas" : ""
-            println("Run $i/$runs$gridtext:")
-            df, dayviols, hourviols = startrun(selectcells, shareEV, coincidencesuffix, usegridareas;
-                                        iterations_per_cell, save, seed=seeds[i], batchname)
+            println("Run $i/$runs:")
+            df, dayviols, hourviols = singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cell, save, seed=seeds[i], batchname)
             avgbatchviolations_days .+= dayviols
             avgbatchviolations_hours .+= hourviols
             dfs = [dfs; summarize(df, seeds[i])]
@@ -69,80 +53,43 @@ function runmodel(selectcells="city", coincidence="", shareEV=1;
         dft[:, 3:end] ./= runs
 
         if save
-            CSV.write("Gridmodelsummary $batchname$selectcells$coincidencesuffix $seed table.csv", dfs)
-            CSV.write("Gridmodelmeancells $batchname$selectcells$coincidencesuffix $seed table.csv", dft)
+            CSV.write("Gridmodelsummary $batchname$(selectcells)_$profilename $seed table.csv", dfs)
+            CSV.write("Gridmodelmeancells $batchname$(selectcells)_$profilename $seed table.csv", dft)
         end
 
-        return dft, dfs, dfgeo_all, avgbatchviolations_days, avgbatchviolations_hours
+        return dft, dfs, dfgeo, avgbatchviolations_days, avgbatchviolations_hours
     else
-        df, dayviols, hourviols = startrun(selectcells, shareEV, coincidencesuffix, usegridareas;
-                                            iterations_per_cell, save, seed, batchname)
-        return df, summarize(df, seed), dfgeo_all, dayviols, hourviols
+        df, dayviols, hourviols = singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cell, save, seed, batchname)
+        return df, summarize(df, seed), dfgeo, dayviols, hourviols
     end
 end
 
 function summarize(df=nothing, seed=0)
-    columns = [:minVoltage, :max_deltaPower, :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]
+    columns = [:minVoltage, :maxVoltage, :max_deltaPower, :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]
     if df === nothing
-        df1 = DataFrame(min_minVoltage=Float32[], max_maxPower=Float32[])
-        df2 = DataFrame(zeros(Float32, 0, 7), columns)
+        df1 = DataFrame(min_minVoltage=Float32[], max_maxVoltage=Float32[], max_maxPower=Float32[])
+        df2 = DataFrame(zeros(Float32, 0, 8), columns)
     else
         populated = (df.Pop_density .> 0)
-        df1 = DataFrame(min_minVoltage=minimum(df.minVoltage[populated]), max_maxPower=maximum(df.max_deltaPower[populated]))
+        df1 = DataFrame(min_minVoltage=minimum(df.minVoltage[populated]), max_maxVoltage=maximum(df.maxVoltage[populated]), max_maxPower=maximum(df.max_deltaPower[populated]))
         df2 = DataFrame(mean(Matrix(df[populated, columns]), dims=1), columns)
     end
     return [df1 df2]
 end
 
-function startrun(selectcells="", shareEV=1, coincidencesuffix="", usegridareas=false;
-                    iterations_per_cell=100, save=true, seed=0, batchname="")
-
+function singlerun(datasets, shareEV, sharePV_HH, sharePV_AP; iterations_per_cell, save, seed, batchname)
+    (; dfgeo) = datasets
+    params = getparams(2, 3)
+    
     resultnames = [:Pop_density, :Pop_type, :nBranches, :CustomersCalc, :CustomersInitial, :CustomersPerKm,
                     :CustomersPerTransformer, :NumberOfTransformers, :TrCap, :AVGEnergy, :LLVMax,
                     :maxZearth, :Cable1, :Cable2, :Cable3, :Cable4, :Cable5, :nCab1, :nCab2, :nCab3, :nCab4, :nCab5,
-                    :TransformerDemand, :meanCableDemand, :minVoltage, :max_deltaPower,
+                    :TransformerDemand, :meanCableDemand, :minVoltage, :maxVoltage, :max_deltaPower, :annual_common_load, :annual_residential_load, :annual_PV_production, :tot_PV_installations, :PV_sites, :total_EVs,
                     :viol_voltagelow, :viol_voltagehigh, :viol_transformer, :viol_cable, :viol_any]
 
     nresults = length(resultnames)
-
-    if usegridareas
-        totalresults = zeros(Float32, nresults, 0)
-        cellids = zeros(Int, 0)
-        viol_days, viol_hours = zeros(Int, 365, 5), zeros(Int, 24, 5)
-        for (i, gridarea) in enumerate(["SE1", "SE2", "SE3", "SE4"])
-            println("Running model with cells in $gridarea...")
-            datasets = readdatasets(selectcells, coincidencesuffix, gridarea)
-            results, vdays, vhours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
-            viol_days .+= vdays
-            viol_hours .+= vhours
-            totalresults = [totalresults results]
-            cellids = [cellids; datasets.dfgeo.cellid]
-        end
-        cellid_correctorder = readgeodata(selectcells).cellid
-        ii = indexin(cellid_correctorder, cellids)
-        totalresults = totalresults[:, ii]
-    else
-        datasets = readdatasets(selectcells, coincidencesuffix, "")
-        totalresults, viol_days, viol_hours = singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
-    end
-
-    df = DataFrame(totalresults', resultnames)
-    intcolumns = [1:5; 7:9; 13:22]
-    df[!, intcolumns] .= Int.(df[!, intcolumns])
-    avgviolations_days, avgviolations_hours = viol_days/iterations_per_cell, viol_hours/iterations_per_cell
-    if save
-        savefiles("$batchname$selectcells$coincidencesuffix $seed", df, avgviolations_days, avgviolations_hours)
-    end
-
-    return df, avgviolations_days, avgviolations_hours
-end
-
-function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
-    params = getparams(2, 3)
-    (; dfgeo) = datasets      # unpack these variables from datasets
-
-    totalcells = length(dfgeo.pop)
-    results = zeros(Float32, nresults, totalcells)
+    ncells = size(dfgeo, 1)
+    results = zeros(Float32, nresults, ncells)
 
     p = 5
     cablevars = (; cable_R=zeros(p), cable_X=zeros(p), nCables=zeros(Int, p), ixCable=zeros(Int, p), Cable=zeros(Int, p), Z_earth=zeros(p+1))
@@ -152,15 +99,16 @@ function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
     threaded_preallocated = [deepcopy(preallocated_arrays) for i=1:Threads.nthreads()+1]
 
     Random.seed!(seed)
-    random_index_100 = stack(random_indices(100, 6, iterations_per_cell) for i=1:3; dims=3)   # (nprofiles in profile_coincidences, nsegments+1, iterations_per_cell), +1 segment for load from remaining customers at transformer
+    random_index_100 = stack(random_indices(100, 6, iterations_per_cell) for i=1:4; dims=3)   # (nprofiles in profile_coincidences, nsegments+1, iterations_per_cell), +1 segment for load from remaining customers at transformer
 
-    ncells = size(dfgeo, 1)
     println("Iterating over $ncells cells, with $iterations_per_cell random combinations of aggregated profiles per cell.")
     progressbar = Progress(ncells, 1)
     @time Threads.@threads for cell in 1:ncells
         thr = Threads.threadid()
         preallocated = (; threaded_preallocated[thr]..., random_index_100)
-        results[:, cell] = networkmodel!(cell, shareEV, iterations_per_cell, preallocated, datasets, params)
+        cell_sharePV_HH = sharePV_HH isa AbstractVector ? sharePV_HH[cell] : sharePV_HH
+        cell_sharePV_AP = sharePV_AP isa AbstractVector ? sharePV_AP[cell] : sharePV_AP
+        results[:, cell] = networkmodel!(cell, shareEV, cell_sharePV_HH, cell_sharePV_AP, iterations_per_cell, preallocated, datasets, params)
         preallocated.totalviolations_days .+= preallocated.violations_days
         preallocated.totalviolations_hours .+= preallocated.violations_hours
         next!(progressbar)
@@ -168,7 +116,18 @@ function singlerun(datasets, nresults, shareEV, iterations_per_cell, seed)
 
     viol_days = sum(p.totalviolations_days for p in threaded_preallocated)
     viol_hours = sum(p.totalviolations_hours for p in threaded_preallocated)
-    return results, viol_days, viol_hours
+
+    df = DataFrame(results', resultnames)
+    intcolumns = [1:5; 7:9; 13:22]
+    df[!, intcolumns] .= Int.(df[!, intcolumns])
+    avgviolations_days, avgviolations_hours = viol_days/iterations_per_cell, viol_hours/iterations_per_cell
+
+    if save
+        (; selectcells, profilename) = datasets
+        savefiles("$batchname$(selectcells)_$profilename $seed", df, avgviolations_days, avgviolations_hours)
+    end
+
+    return df, avgviolations_days, avgviolations_hours
 end
 
 function savefiles(selectcells, df, dayviolations, hourviolations)
@@ -190,7 +149,7 @@ function readrun(selectcells, hh, apt)
     end
 end
 
-function readbatch(batchname, selectcells, coincidence)
+function readbatch(batchname, selectcells, profilename)
     batchname = isempty(batchname) ? "" : "$batchname "
     runs = 0
     avgbatchviolations_days, avgbatchviolations_hours = zeros(Float64, 366, 5), zeros(Float64, 24, 5)
@@ -212,9 +171,8 @@ function readbatch(batchname, selectcells, coincidence)
     println("Aggregated results from $runs runs.")
     avgbatchviolations_days ./= runs
     avgbatchviolations_hours ./= runs
-    coincidencesuffix = isempty(coincidence) ? "" : "_$coincidence"
-    dfs = CSV.read("Gridmodelsummary $batchname$selectcells$coincidencesuffix table.csv", DataFrame)
-    dft = CSV.read("Gridmodelmeancells $batchname$selectcells$coincidencesuffix table.csv", DataFrame)
+    dfs = CSV.read("Gridmodelsummary $batchname$(selectcells)_$profilename table.csv", DataFrame)
+    dft = CSV.read("Gridmodelmeancells $batchname$(selectcells)_$profilename table.csv", DataFrame)
     return dft, dfs, avgbatchviolations_days, avgbatchviolations_hours
 end
 

@@ -7,6 +7,9 @@ AG = ArchGDAL
 
 DATAFOLDER = "$(@__DIR__)/../data"
 
+const INTERVAL = 15    # minutes per time slot        
+const SLOTS_PER_HOUR = 60 ÷ INTERVAL
+
 export readgeodata, setup, loadHDF5, GDF, GFT, GI, GO, AG, CSV, Rasters, mean, openmap
 
 "Read 1 km population data into a GeoDataFrame."
@@ -15,7 +18,7 @@ function getpop()
     # https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/statistik-pa-rutor/
     # gdf = GDF.read("$DATAFOLDER/TotRut_SweRef.gpkg")              # 534712 polygons and SWEREF99 cell ID ("Ruta")
     # gdf = GDF.read("$DATAFOLDER/totalbefolkning_1km_221231.gpkg")   # 114800 polygons, SWEREF99 cell ID, cellsize (=1000), population
-    gdf = GDF.read("$DATAFOLDER/Totalbefolkning_1km_211231.gpkg")   # 114800 polygons, SWEREF99 cell ID, cellsize (=1000), population
+    gdf = GDF.read(GDF.ArchGDALDriver(), "$DATAFOLDER/Totalbefolkning_1km_211231.gpkg")   # 114800 polygons, SWEREF99 cell ID, cellsize (=1000), population
     select!(gdf, [:geometry, :Ruta, :Pop])
     rename!(gdf, [:geometry, :cellid, :pop])
 
@@ -82,7 +85,7 @@ decode_coords(ruta::String) = (parse(Int, ruta[1:6]), parse(Int, ruta[7:end])) .
 function getdesoraster()
     # Geopackage of DeSO boundaries (vector data):
     # https://www.scb.se/vara-tjanster/oppna-data/oppna-geodata/deso--demografiska-statistikomraden/
-    dfdeso = GDF.read("$DATAFOLDER/DeSO_2018_v2.gpkg")
+    dfdeso = GDF.read(GDF.ArchGDALDriver(),"$DATAFOLDER/DeSO_2018_v2.gpkg")
     dfdeso.area_km2 = Rasters.GeoInterface.area.(dfdeso.geometry) / 1e6
     swe = rasterizeSWEREF99(dfdeso, :geometry)
     return swe, dfdeso
@@ -117,10 +120,6 @@ function rasterize_geovector(gv, xlim, ylim, interval, crs; T=UInt32, missingval
     return raster
 end
 
-"Area of the intersection of two polygons"
-# THe GI.MultiPolygon wrappers shouldn't be needed, see https://github.com/evetion/GeoDataFrames.jl/issues/116#issuecomment-3008809795
-
-"Calculate the intersected area matrix of all 1 km cells and DeSO areas (9 minute run time)."
 
 # getcoords(point) = (GI.getcoord(point,1), GI.getcoord(point,2))
 # centercoords(geometry) = getcoords(GI.getpoint(GI.getgeom(geometry, 1), 1)) .+ 500
@@ -426,7 +425,7 @@ function readgeodata(selectcells::String, gridarea="", cellids=Int[])
     end
 
     println("    loading cell geodata$text...")
-    df = CSV.read("$DATAFOLDER/geodata_DESO.csv", DataFrame)
+    df = CSV.read("$DATAFOLDER/geodata_DESO_roofs_new_cars.csv", DataFrame)
     
     if selectcells == "cells"
         ii = indexin(cellids, df.cellid) |> sort
@@ -467,11 +466,16 @@ function insertcoords!(df)
     return df
 end
 
-"loadHDF5(filename, varnames...): Reads variables [varname1, varname2, ...] of the HDF5 file $DATAFOLDER/[filename].h5."
+"""
+loadHDF5(filename, varnames...): Reads variables [varname1, varname2, ...] of the HDF5 file $DATAFOLDER/[filename].h5 and
+    returns them as a NamedTuple. If no varnames are given, reads all variables in the file.
+"""
 function loadHDF5(filename, varnames...)
-    prefixedvarnames = Tuple("/$x" for x in varnames)
     h5open("$DATAFOLDER/$filename.h5", "r") do file
-        read(file, prefixedvarnames...)
+        varnames = (isempty(varnames) ? Tuple(keys(file)) : varnames)
+        data = read(file, varnames...)
+        varnames_symbols = Symbol.(varnames)
+        return NamedTuple{varnames_symbols}(length(varnames) == 1 ? (data,) : data)
     end
 end
 
@@ -493,42 +497,71 @@ end
 
 function save_profile_aggregations(scenarios=["Logged", "Toymodel"]; n=100)
     # Runtime 22 + 17 + 51 seconds on laptop
-    (; profilenumbers) = getparams(2, 3, false)
+    (; profilenumbers) = getparams(2, 3)
+
+    hh, ap = loadHDF5("residentialdemand", "HHLoadProfile", "APTLoadProfile") # kWh per 15 min
+    hh .*= 1000 * SLOTS_PER_HOUR    # convert to W
+    ap .*= 1000 * SLOTS_PER_HOUR
+
+    DemandHH = hh       # number of profiles must exceed max CustomersPerTransformer
+    DemandAP = ap       # number of profiles must exceed max CustomersPerTransformer
+
+    h5open("$DATAFOLDER/profile_aggregations_households.h5", "w") do file
+        println("profilesHH...")
+        @time x = randomize_profile_aggregations(DemandHH, profilenumbers, n; seed=23)
+        file["/HH", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x    # total load
+        x = 0; GC.gc()
+        println("profilesAP...")
+        @time x = randomize_profile_aggregations(DemandAP, profilenumbers, n; seed=24)
+        file["/AP", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x    # total load
+        x = 0; GC.gc()
+    end
+
+    dfgeo = CSV.read("$DATAFOLDER/geodata_DESO.csv", DataFrame)
+    pv_regions = unique(dfgeo.region)
+
+    h5open("$DATAFOLDER/profile_aggregations_PV.h5", "w") do h5file
+        for (i, region) in enumerate(pv_regions)
+            println("profilesPV $region...")
+            
+            # 1. Load the specific CSV for this region 
+            filename = "$DATAFOLDER/pv_profiles_$region.csv"
+            pv_data = CSV.read(filename, DataFrame)
+            
+            # 2. Process the data
+            pv = coalesce.(Matrix(pv_data), 0.0)  # Replace missing values with 0.0
+            pv[pv .< 0] .= 0
+            pv .*= 1000 * SLOTS_PER_HOUR    # convert to W
+            
+            # 3. Create aggregations and save to HDF5 under the region name
+            @time x = randomize_profile_aggregations(pv, profilenumbers, n; seed=26+i)
+            h5file["/$region", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x
+            
+            # clean up memory before loading the next region
+            x = 0; pv = 0; pv_data = 0; GC.gc() 
+        end
+    end
 
     for scenarioEV in scenarios
-        regions = (scenarioEV == "Logged") ? [""] : ["_SE1", "_SE2", "_SE3", "_SE4"]
-        for (regnr, region) in enumerate(regions)
-            if scenarioEV == "Logged"
-                df = CSV.read("$DATAFOLDER/chargeenergy.csv", DataFrame)
-                cc = Matrix(df) 
-                cc[cc .< 0] .= 0
-            elseif scenarioEV == "Toymodel"
-                cct, cars = read_toymodel_charging()
-                cc = cct[:,:,regnr]  
-            end
+        if scenarioEV == "Logged"
+            regions = ["default"]
+            df = CSV.read("$DATAFOLDER/chargeenergy.csv", DataFrame)
+            cc_2d = Matrix(df)
+            chargedata = reshape(cc_2d, (size(cc_2d)..., 1))    # make 3D array with single region
+            chargedata[chargedata .< 0] .= 0
+        elseif scenarioEV == "Toymodel"
+            regions = ["SE1", "SE2", "SE3", "SE4"]
+            chargedata, cars = read_toymodel_charging()
+        end
 
-            cc .*= 1000 * SLOTS_PER_HOUR # convert to W
+        h5open("$DATAFOLDER/profile_aggregations_EV_$scenarioEV.h5", "w") do file
+            for (regnr, region) in enumerate(regions)
+                println("profilesEV $scenarioEV $region...")
+                cc = chargedata[:, :, regnr] * 1000 * SLOTS_PER_HOUR    # convert to W
+                DemandEV = add_shifted_profiles(cc; periods=0, weeks=2)     # expands EV profiles 5x; total must exceed max carsperHH*CustomersPerTransformer
 
-            hh, ap = loadHDF5("residentialdemand", "HHLoadProfile", "APTLoadProfile") # kWh per 15 min
-            hh .*= 1000 * SLOTS_PER_HOUR # convert to W
-            ap .*= 1000 * SLOTS_PER_HOUR
-
-            DemandHH = hh                                               # number of profiles must exceed max CustomersPerTransformer
-            DemandAP = ap                                               # number of profiles must exceed max CustomersPerTransformer
-            DemandEV = add_shifted_profiles(cc; periods=0, weeks=2)     # expands EV profiles 5x; total must exceed max carsperHH*CustomersPerTransformer
-
-            h5open("$DATAFOLDER/profile_coincidences_$scenarioEV$region.h5", "w") do file
-                println("$scenarioEV $region profilesHH...")
-                @time x = randomize_profile_aggregations(DemandHH, profilenumbers, n; seed=23)
-                file["/profilesHH", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x    # total load
-                x = 0; GC.gc()
-                println("$scenarioEV $region profilesAP...")
-                @time x = randomize_profile_aggregations(DemandAP, profilenumbers, n; seed=24)
-                file["/profilesAP", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x    # total load
-                x = 0; GC.gc()
-                println("$scenarioEV $region profilesEV...")
                 @time x = randomize_profile_aggregations(DemandEV, profilenumbers, n; seed=25)
-                file["/profilesEV", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x ./ profilenumbers[1:size(x,2)]'   # coincidence (so divide by profilenumbers after summing to get mean)
+                file["/$region", chunk=HDF5.heuristic_chunk(x), filters=ZstdFilter()] = x ./ profilenumbers[1:size(x,2)]'   # coincidence (so divide by profilenumbers after summing to get mean)
             end
         end
     end
@@ -569,7 +602,7 @@ end
 function read_toymodel_charging()
     df = CSV.read("$DATAFOLDER/Test_2_74_yes_15_min_2024.csv", DataFrame)
     cars = unique(df.trsp)
-    nt, nc, np = SLOTS_PER_YEAR, length(cars), 4
+    nt, nc, np = 365 * 24 * SLOTS_PER_HOUR, length(cars), 4
     toymodel_charge = zeros(nt, nc, np)
     i = 1
     for t = 1:nt, c = 1:nc, p = 1:np
